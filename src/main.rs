@@ -106,7 +106,7 @@ fn keycode_for_keysym(
 }
 
 fn launch_terminal() {
-    match Command::new("xterm").spawn() {
+    match Command::new("uxterm").spawn() {
         Ok(mut child) => {
             std::thread::spawn(move || {
                 let _ = child.wait();
@@ -184,7 +184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .atom;
 
     let wm_delete_window = conn
-        .intern_atom(false, b"DELETE_WINDOW")?
+        .intern_atom(false, b"WM_DELETE_WINDOW")?
         .reply()?
         .atom;
 
@@ -192,6 +192,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let k_keysym = xkeysym::Keysym::from_char('k');
     let t_keysym = xkeysym::Keysym::from_char('t');
     let q_keysym = xkeysym::Keysym::from_char('q');
+    let c_keysym = xkeysym::Keysym::from_char('c');
+    let d_keysym = xkeysym::Keysym::from_char('d');
 
     let super_j = keycode_for_keysym(&conn, j_keysym)?
         .ok_or("Could not find the j key in the keyboard mapping")?;
@@ -204,6 +206,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let super_q = keycode_for_keysym(&conn, q_keysym)?
         .ok_or("Could not find the q key in the keyboard mapping")?;
+
+    let super_c = keycode_for_keysym(&conn, c_keysym)?
+        .ok_or("Could not find the c key in the keyboard mapping")?;
+
+    let super_d = keycode_for_keysym(&conn, d_keysym)?
+        .ok_or("Could not find the d key in the keyboard mapping")?;
 
     // A passive grab is what routes a combo to us at all - without one the
     // key event goes to the focused window and never reaches this loop.
@@ -243,6 +251,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         root,
         ModMask::M1,
         super_q,
+        GrabMode::ASYNC,
+        GrabMode::ASYNC,
+    )?
+    .check()?;
+
+    conn.grab_key(
+        false,
+        root,
+        ModMask::M1,
+        super_c,
+        GrabMode::ASYNC,
+        GrabMode::ASYNC,
+    )?
+    .check()?;
+
+    conn.grab_key(
+        false,
+        root,
+        ModMask::M1,
+        super_d,
         GrabMode::ASYNC,
         GrabMode::ASYNC,
     )?
@@ -395,6 +423,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             wm_delete_window,
                         )?;
                     }
+
+                    /*if let Some(&window_id) = window_order.get(focused_index) {
+                        close_window(
+                            &conn,
+                            window_id,
+                            wm_protocols,
+                            wm_delete_window,
+                        )?;*/ 
+                    
                 } else if event.detail == super_t {
                     launch_terminal();
                 } else {
@@ -425,6 +462,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // ...and actually give it the focus.
                         focus_window(&conn, window_id)?;
                     }
+                }
+
+                if event.detail == super_c {
+                    Command::new("pkill")
+                        .arg("core_wm")
+                        .status()
+                        .expect("failed to ratio the app");
+
+                }
+
+                if event.detail == super_d {
+                    Command::new("dmenu_run");
                 }
             }
 
