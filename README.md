@@ -40,7 +40,18 @@ I didn't really like it. I want this hole project to be simple and the way I wan
 - Binds `ALT+J` / `ALT+K` to cycle focus forward and backward, wrapping at both ends.
 - Focuses the first window on startup, and re-points focus when the focused window closes.
 - Closes the focused window on `ALT+Q`, using the ICCCM `WM_DELETE_WINDOW` handshake.
-- Spawns a terminal on `ALT+T`.
+- Spawns a terminal on `ALT+T` (`$TERMINAL`, then `uxterm` / `xterm` / `x-terminal-emulator`).
+- **Floating windows.** `ALT+SPACE` pops the focused window out of the tiling into a centred
+  floating window (and puts it back). Floating windows are skipped by the layout engine, so
+  the remaining tiled columns fill the screen behind them.
+- **Mouse move/resize.** `ALT+LEFT` drags a window to move it, `ALT+RIGHT` drags to resize it.
+  Dragging a tiled window floats it automatically and reflows the rest. Floating windows get
+  a 60% × 60% centred size when first floated.
+- **Click to focus.** Plain clicks focus and raise the window under the pointer, then replay
+  the click to the application so it still receives it.
+- **Application launcher on `ALT+D`.** Spawns `dmenu_run` by default (override with the
+  `COREWM_MENU` environment variable, e.g. `COREWM_MENU="rofi -show run"`).
+- **Clean quit on `ALT+C`.** Exits the event loop cleanly instead of `pkill`ing itself.
 
 ## Keybindings
 
@@ -50,14 +61,27 @@ for now — see [Known Limitations](#known-limitations).
 > You can change it to `SUPER` if you want, see [`docs/documentation.md`](docs/documentation.md)
 > for more details.
 
-| Key     | Action                        |
-| ------- | ----------------------------- |
-| `ALT+J` | Cycle focus forward           |
-| `ALT+K` | Cycle focus backward          |
-| `ALT+T` | Spawn a terminal (`xterm`)    |
-| `ALT+Q` | Close the focused window      |
+| Key         | Action                                      |
+| ----------- | ------------------------------------------- |
+| `ALT+J`     | Cycle focus forward                         |
+| `ALT+K`     | Cycle focus backward                        |
+| `ALT+T`     | Spawn a terminal                            |
+| `ALT+D`     | Open the app launcher (`dmenu_run`)         |
+| `ALT+SPACE` | Toggle floating for the focused window      |
+| `ALT+Q`     | Close the focused window                    |
+| `ALT+C`     | Quit core_WM (cleanly)                      |
+
+Mouse:
+
+| Input          | Action                                                      |
+| -------------- | ----------------------------------------------------------- |
+| Left click     | Focus + raise the window under the pointer (click is replayed) |
+| `ALT+LEFT` drag | Move window; a tiled window floats automatically           |
+| `ALT+RIGHT` drag| Resize window (min 50×50); a tiled window floats automatically |
 
 Focus wraps in both directions, so `ALT+J` past the last window lands back on the first.
+Floating windows stay in the focus cycle and keep their own geometry until you toggle them
+back into the tiling.
 
 ## Current Progress
 
@@ -65,6 +89,27 @@ Focus wraps in both directions, so `ALT+J` past the last window lands back on th
 > For the bigger picture, see [Goals](#goals) and [Roadmap](#roadmap).
 
 > Yeah, I started adding dates, it was getting out of hand
+
+### Latest(major) usability pass: floating windows, mouse control, click to focus, app launcher
+
+The tiling is still the same vertical-column split, but windows can now escape it:
+
+- **Floating toggle (`ALT+SPACE`).** `ManagedWindow::floating` is finally read: the layout
+  engine filters floating windows out, so tiled windows reflow to fill the gap, and floating
+  windows are placed at 60% × 60% of the screen, centred and raised.
+- **Mouse move/resize.** Passive grabs on the root for `ALT+Button1` (move) and
+  `ALT+Button3` (resize) feed `MotionNotify` deltas into the window's geometry until release.
+  Dragging a tiled window auto-floats it first, then reflows the rest.
+- **Click to focus.** A synchronous grab on plain button presses focuses/raises the clicked
+  window and uses `Allow::REPLAY_POINTER` so the click still reaches the application.
+- **App launcher (`ALT+D`).** Properly spawns `dmenu_run` (use `COREWM_MENU` to point it at
+  anything else, e.g. `rofi -show run`). Previously the line created a `Command` and dropped
+  it without ever spawning.
+- **Terminal fallback.** `ALT+T` tries `$TERMINAL`, then `uxterm`, `xterm`,
+  `x-terminal-emulator`, and reports failures instead of dying silently.
+- **Clean quit (`ALT+C`).** Breaks out of the event loop and returns, instead of shelling out
+  to `pkill core_wm`.
+- Shared `spawn_line()` helper reaps children on a background thread so nothing zombies out.
 
 ### Latest(major) 16.10.2026, 14:12: closing windows with ALT+Q
 
@@ -135,17 +180,21 @@ Deliberately minimal for a first cut, but worth knowing:
   without guarding the empty case.~~ **Fixed** — `arrange_windows()` now returns early when
   the window list is empty.
 - **No gaps or borders.** Windows sit flush against each other.
-- **Floating isn't wired up.** The `floating` flag exists but nothing reads it yet.
-- **User-driven changes don't stick.** A window that resizes or moves itself keeps that
-  geometry until the next map/destroy triggers a re-layout.
-- **Clicking a window doesn't move focus.** Focus only moves with `ALT+J` / `ALT+K`;
-  there's no `ButtonPress` or `FocusIn` handling yet.
-  - Hovering happens to focus a window too, since focus reverts to `POINTER_ROOT` — so
-    moving the mouse across the screen shifts focus. Unplanned, but it works.
+- ~~**Floating isn't wired up.**~~ **Fixed** — `ALT+SPACE` toggles floating, floating windows
+  are skipped by the layout, and `ALT+LEFT` / `ALT+RIGHT` drag move/resize.
+- **No snap or minimise.** Floating windows can be moved and resized freely, but there's no
+  edge snapping and no minimise/iconify handling.
+- **User-driven changes don't stick.** A tiled window that resizes or moves itself keeps that
+  geometry until the next map/destroy triggers a re-layout. (Floating windows are fine.)
+- ~~**Clicking a window doesn't move focus.**~~ **Fixed** — plain clicks focus and raise the
+  window under the pointer via a synchronous grab that replays the click to the client.
+  - Moving the mouse without clicking still doesn't move focus; the old hover side effect
+    from `POINTER_ROOT` revert remains.
 - **`ALT+Q` only works if the client cooperates.** It sends `WM_DELETE_WINDOW`, so a
   client that ignores the protocol just stays open. Nothing is force-killed.
-- **Keybindings are hardcoded.** Four of them, compiled straight into the binary — see
-  [Keybindings](#keybindings). No config file yet. (But I mean, dwm is source-edited, too)
+- **Keybindings are hardcoded.** Seven keybindings plus mouse drags, compiled straight into
+  the binary — see [Keybindings](#keybindings). No config file yet. (But I mean, dwm is
+  source-edited, too)
 
 
 ## Requirements
@@ -156,6 +205,12 @@ Deliberately minimal for a first cut, but worth knowing:
 The runtime dependencies are `x11rb` and `xkeysym`. `x11rb` speaks the X11 protocol
 directly over a socket — no Xlib, no C bindings — and `xkeysym` is used to translate
 keycodes into keysyms when resolving keybindings.
+
+External programs (optional, looked up on `PATH` at the moment you press the key):
+
+- a terminal for `ALT+T` — `$TERMINAL`, else `uxterm`, `xterm` or `x-terminal-emulator`
+- `dmenu_run` for `ALT+D` — install `dmenu` (or set `COREWM_MENU` to another launcher such as
+  `rofi -show run`)
 
 ## Building
 
@@ -208,8 +263,9 @@ But before you do that:
 
 - Compile the code with either `nix develop` or with `cargo build --release`. The binary lands in `target/release/corewm`
 - Then, you can put `exec /path/to/corewm` into your `corewm-session file` (Don't forget the `#!bin/sh`)
-    - **Remember:** `ALT+T` launches `xterm` and nothing else, so if your daily driver is
-      kitty or anything else, spawn it in the session file before you call `exec`. 
+    - **Remember:** `ALT+T` launches a terminal (`$TERMINAL`, then `uxterm`/`xterm`), and
+      `ALT+D` runs `dmenu_run`, so if your daily driver is kitty or anything else, either
+      set `TERMINAL`/`COREWM_MENU` or spawn it in the session file before you call `exec`.
 - For screen settings:
     - You can declare display settings in your `corewm-session` with `xrandr`
         - **Example:** `xrandr --output eDP-1`

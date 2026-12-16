@@ -4,18 +4,21 @@ use std::process::Command;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    ChangeWindowAttributesAux, 
-    ConfigWindow, 
-    ConfigureWindowAux, 
-    ConnectionExt, 
+    Allow,
+    ButtonIndex,
+    ChangeWindowAttributesAux,
+    ClientMessageEvent,
+    ConfigWindow,
+    ConfigureWindowAux,
+    ConnectionExt,
     EventMask,
-    GrabMode, 
-    InputFocus, 
-    ModMask, 
-    StackMode, 
-    Time, 
-    Window, 
-    ClientMessageEvent, 
+    GrabMode,
+    InputFocus,
+    KeyButMask,
+    ModMask,
+    StackMode,
+    Time,
+    Window,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -29,33 +32,57 @@ struct ManagedWindow {
     floating: bool,
 }
 
-// This function arranges the windows and is the "main" tiling logic
+// The two things a mouse drag can do to a floating window.
+#[derive(Clone, Copy)]
+enum DragMode {
+    Move,
+    Resize,
+}
+
+// Everything a drag needs to remember from the moment the button went down.
+struct DragState {
+    window: Window,
+    mode: DragMode,
+    start_root_x: i16,
+    start_root_y: i16,
+    orig_x: i16,
+    orig_y: i16,
+    orig_width: u16,
+    orig_height: u16,
+}
+
+// This function arranges the tiled windows and is the "main" tiling logic.
+// Floating windows are skipped: they keep whatever geometry they were given.
 fn arrange_windows(
     conn: &RustConnection,
     windows: &HashMap<u32, ManagedWindow>,
-    window_order: &Vec<u32>,
+    window_order: &[u32],
     screen_width: u32,
     screen_height: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if windows.len() == 0 {
+    let tiled: Vec<&ManagedWindow> = window_order
+        .iter()
+        .filter_map(|window_id| windows.get(window_id))
+        .filter(|window| !window.floating)
+        .collect();
+
+    if tiled.is_empty() {
         return Ok(());
     }
 
-    let window_width = screen_width / windows.len() as u32;
+    let window_width = (screen_width / tiled.len() as u32).max(1);
 
-    for (index, window_id) in window_order.iter().enumerate() {
-        if let Some(window) = windows.get(window_id) {
-            let x = index as u32 * window_width;
+    for (index, window) in tiled.iter().enumerate() {
+        let x = index as u32 * window_width;
 
-            conn.configure_window(
-                window.id,
-                &ConfigureWindowAux::new()
-                    .x(x as i32)
-                    .y(0)
-                    .width(window_width)
-                    .height(screen_height),
-            )?;
-        }
+        conn.configure_window(
+            window.id,
+            &ConfigureWindowAux::new()
+                .x(x as i32)
+                .y(0)
+                .width(window_width)
+                .height(screen_height),
+        )?;
     }
 
     Ok(())
@@ -105,18 +132,157 @@ fn keycode_for_keysym(
     Ok(None)
 }
 
-fn launch_terminal() {
-    match Command::new("uxterm").spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
+// Spawns a command line ("program arg arg") and reaps the child on a
+// background thread, so long-running apps don't pile up as zombies.
+fn spawn_line(line: &str) -> std::io::Result<()> {
+    let mut parts = line.split_whitespace();
+    let program = parts.next().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty command line")
+    })?;
 
-        Err(error) => {
-            eprintln!("Failed to launch terminal: {error}");
+    let mut child = Command::new(program).args(parts).spawn()?;
+
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+
+    Ok(())
+}
+
+fn launch_terminal() {
+    let mut candidates: Vec<String> = Vec::new();
+
+    // $TERMINAL first, so people can point ALT+T at kitty/alacritty/foot.
+    if let Ok(terminal) = std::env::var("TERMINAL") {
+        if !terminal.trim().is_empty() {
+            candidates.push(terminal);
         }
     }
+
+    candidates.extend(
+        ["uxterm", "xterm", "x-terminal-emulator"]
+            .iter()
+            .map(|terminal| (*terminal).to_string()),
+    );
+
+    for candidate in &candidates {
+        match spawn_line(candidate) {
+            Ok(()) => return,
+            Err(error) => eprintln!("core_WM: could not launch {candidate}: {error}"),
+        }
+    }
+}
+
+// ALT+D: run a menu. dmenu_run is the default; COREWM_MENU can override it
+// with any command line (rofi -show run, fuzzel, bemenu-run, ...).
+fn launch_menu() {
+    let launcher = std::env::var("COREWM_MENU").unwrap_or_else(|_| String::from("dmenu_run"));
+
+    if let Err(error) = spawn_line(&launcher) {
+        eprintln!("core_WM: could not launch the menu ({launcher}): {error}");
+        eprintln!("core_WM: install dmenu, or set COREWM_MENU to your launcher");
+    }
+}
+
+// ALT+SPACE: pop the focused window out of the tiling (or back into it).
+fn toggle_float(
+    conn: &RustConnection,
+    windows: &mut HashMap<u32, ManagedWindow>,
+    window_order: &[u32],
+    focused_index: usize,
+    screen_width: u32,
+    screen_height: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(&window_id) = window_order.get(focused_index) else {
+        return Ok(());
+    };
+
+    let Some(window) = windows.get_mut(&window_id) else {
+        return Ok(());
+    };
+
+    window.floating = !window.floating;
+
+    if window.floating {
+        // Give it a sensible floating size in the middle of the screen.
+        let width = ((screen_width as f64 * 0.6) as u16).max(200);
+        let height = ((screen_height as f64 * 0.6) as u16).max(150);
+        let x = ((screen_width.saturating_sub(width as u32)) / 2) as i16;
+        let y = ((screen_height.saturating_sub(height as u32)) / 2) as i16;
+
+        window.x = x;
+        window.y = y;
+        window.width = width;
+        window.height = height;
+
+        conn.configure_window(
+            window_id,
+            &ConfigureWindowAux::new()
+                .x(i32::from(x))
+                .y(i32::from(y))
+                .width(u32::from(width))
+                .height(u32::from(height))
+                .stack_mode(StackMode::ABOVE),
+        )?;
+
+        focus_window(conn, window_id)?;
+    }
+
+    arrange_windows(conn, windows, window_order, screen_width, screen_height)?;
+
+    Ok(())
+}
+
+// ALT+drag: pull a window out of the tiling (if it isn't floating already)
+// and start moving or resizing it under the pointer.
+#[allow(clippy::too_many_arguments)]
+fn begin_drag(
+    conn: &RustConnection,
+    windows: &mut HashMap<u32, ManagedWindow>,
+    window_order: &[u32],
+    focused_index: &mut usize,
+    screen_width: u32,
+    screen_height: u32,
+    window_id: Window,
+    mode: DragMode,
+    root_x: i16,
+    root_y: i16,
+) -> Result<Option<DragState>, Box<dyn std::error::Error>> {
+    let Some(window) = windows.get_mut(&window_id) else {
+        return Ok(None);
+    };
+
+    let was_tiled = !window.floating;
+    window.floating = true;
+
+    let drag = DragState {
+        window: window_id,
+        mode,
+        start_root_x: root_x,
+        start_root_y: root_y,
+        orig_x: window.x,
+        orig_y: window.y,
+        orig_width: window.width,
+        orig_height: window.height,
+    };
+
+    conn.configure_window(
+        window_id,
+        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+    )?;
+
+    focus_window(conn, window_id)?;
+
+    if let Some(index) = window_order.iter().position(|&id| id == window_id) {
+        *focused_index = index;
+    }
+
+    // The window just left the tiling, so the others should fill its gap.
+    if was_tiled {
+        arrange_windows(conn, windows, window_order, screen_width, screen_height)?;
+    }
+
+    Ok(Some(drag))
 }
 
 fn close_window(
@@ -140,7 +306,7 @@ fn close_window(
 
     conn.send_event(
         false,
-        window, 
+        window,
         EventMask::NO_EVENT,
         event,
     )?
@@ -175,6 +341,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut window_order: Vec<u32> = Vec::new();
 
     let mut focused_index: usize = 0;
+    let mut drag: Option<DragState> = None;
 
     println!("core_WM: running(hopefully. maybe.)");
 
@@ -194,6 +361,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let q_keysym = xkeysym::Keysym::from_char('q');
     let c_keysym = xkeysym::Keysym::from_char('c');
     let d_keysym = xkeysym::Keysym::from_char('d');
+    let space_keysym = xkeysym::Keysym::space;
 
     let super_j = keycode_for_keysym(&conn, j_keysym)?
         .ok_or("Could not find the j key in the keyboard mapping")?;
@@ -212,6 +380,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let super_d = keycode_for_keysym(&conn, d_keysym)?
         .ok_or("Could not find the d key in the keyboard mapping")?;
+
+    let super_space = keycode_for_keysym(&conn, space_keysym)?
+        .ok_or("Could not find the space key in the keyboard mapping")?;
 
     // A passive grab is what routes a combo to us at all - without one the
     // key event goes to the focused window and never reaches this loop.
@@ -276,8 +447,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?
     .check()?;
 
+    conn.grab_key(
+        false,
+        root,
+        ModMask::M1,
+        super_space,
+        GrabMode::ASYNC,
+        GrabMode::ASYNC,
+    )?
+    .check()?;
+
+    // Plain clicks: grab them on the root with a synchronous grab, focus the
+    // window under the pointer, then replay the click so the app still gets it.
+    conn.grab_button(
+        true,
+        root,
+        EventMask::BUTTON_PRESS,
+        GrabMode::SYNC,
+        GrabMode::ASYNC,
+        x11rb::NONE,
+        x11rb::NONE,
+        ButtonIndex::ANY,
+        ModMask::default(),
+    )?
+    .check()?;
+
+    // ALT+left drag moves, ALT+right drag resizes. The passive grab stays
+    // active until the button is released, so motion and release come here.
+    conn.grab_button(
+        false,
+        root,
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+        GrabMode::ASYNC,
+        GrabMode::ASYNC,
+        x11rb::NONE,
+        x11rb::NONE,
+        ButtonIndex::M1,
+        ModMask::M1,
+    )?
+    .check()?;
+
+    conn.grab_button(
+        false,
+        root,
+        EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+        GrabMode::ASYNC,
+        GrabMode::ASYNC,
+        x11rb::NONE,
+        x11rb::NONE,
+        ButtonIndex::M3,
+        ModMask::M1,
+    )?
+    .check()?;
+
     // Process X11 events for all eternity(not really)
-    loop {
+    'event_loop: loop {
         let event = conn.wait_for_event()?;
 
         match event {
@@ -290,17 +514,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Although it feels kind of pointless, it works this way
                 // and I'm too scared to touch it.
                 let geometry = conn.get_geometry(window)?.reply()?;
-
-                /* Old window configuration
-                conn.configure_window(
-                    window,
-                    &ConfigureWindowAux::new()
-                        .x(100)
-                        .y(100)
-                        .width(800)
-                        .height(600),
-                )?;
-                */
 
                 // create the struct and give it the window values on a new window
                 let managed_window = ManagedWindow {
@@ -384,18 +597,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Event::DestroyNotify(event) => {
                 // If the focused window is the one going away, focus has to
                 // move, otherwise it is left dangling on a dead window.
-                //let was_focused = window_order.get(focused_index) == Some(&event.window);
-
                 let previously_focused = window_order.get(focused_index).copied();
 
                 windows.remove(&event.window);
                 window_order.retain(|&id| id != event.window);
 
+                if drag.as_ref().is_some_and(|drag| drag.window == event.window) {
+                    drag = None;
+                }
+
                 println!("Window closed: {}", event.window);
 
                 arrange_windows(&conn, &windows, &window_order, screen_width, screen_height)?;
 
-                if window_order.len() == 0 {
+                if window_order.is_empty() {
                     focused_index = 0;
                 } else if previously_focused == Some(event.window) {
                     //choose a valid replacement, if the focused window is killed
@@ -413,6 +628,99 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            Event::ButtonPress(event) => {
+                let child = event.child;
+
+                if event.state.contains(KeyButMask::MOD1) {
+                    // ALT+left = move, ALT+right = resize.
+                    let mode = match u8::from(event.detail) {
+                        1 => Some(DragMode::Move),
+                        3 => Some(DragMode::Resize),
+                        _ => None,
+                    };
+
+                    if let Some(mode) = mode {
+                        if child != x11rb::NONE {
+                            drag = begin_drag(
+                                &conn,
+                                &mut windows,
+                                &window_order,
+                                &mut focused_index,
+                                screen_width,
+                                screen_height,
+                                child,
+                                mode,
+                                event.root_x,
+                                event.root_y,
+                            )?;
+                        }
+                    }
+                } else {
+                    // Plain click: focus and raise whatever is under the pointer.
+                    if child != x11rb::NONE {
+                        if let Some(index) = window_order.iter().position(|&id| id == child) {
+                            focused_index = index;
+
+                            conn.configure_window(
+                                child,
+                                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                            )?;
+
+                            focus_window(&conn, child)?;
+                        }
+                    }
+
+                    // The click grab is synchronous, so the press has to be
+                    // replayed or the application never sees the click.
+                    conn.allow_events(Allow::REPLAY_POINTER, event.time)?
+                        .check()?;
+                }
+            }
+
+            Event::MotionNotify(event) => {
+                if let Some(drag) = drag.as_ref() {
+                    let dx = i32::from(event.root_x) - i32::from(drag.start_root_x);
+                    let dy = i32::from(event.root_y) - i32::from(drag.start_root_y);
+
+                    match drag.mode {
+                        DragMode::Move => {
+                            let x = i32::from(drag.orig_x) + dx;
+                            let y = i32::from(drag.orig_y) + dy;
+
+                            if let Some(window) = windows.get_mut(&drag.window) {
+                                window.x = x as i16;
+                                window.y = y as i16;
+                            }
+
+                            conn.configure_window(
+                                drag.window,
+                                &ConfigureWindowAux::new().x(x).y(y),
+                            )?;
+                        }
+
+                        DragMode::Resize => {
+                            let width = (i32::from(drag.orig_width) + dx).max(50) as u32;
+                            let height = (i32::from(drag.orig_height) + dy).max(50) as u32;
+
+                            if let Some(window) = windows.get_mut(&drag.window) {
+                                window.width = width as u16;
+                                window.height = height as u16;
+                            }
+
+                            conn.configure_window(
+                                drag.window,
+                                &ConfigureWindowAux::new().width(width).height(height),
+                            )?;
+                        }
+                    }
+                }
+            }
+
+            Event::ButtonRelease(_) => {
+                // The passive grab ends with the button, so the drag is over.
+                drag = None;
+            }
+
             Event::KeyPress(event) => {
                 if event.detail == super_q {
                     if let Some(&window_id) = window_order.get(focused_index) {
@@ -423,19 +731,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             wm_delete_window,
                         )?;
                     }
-
-                    /*if let Some(&window_id) = window_order.get(focused_index) {
-                        close_window(
-                            &conn,
-                            window_id,
-                            wm_protocols,
-                            wm_delete_window,
-                        )?;*/ 
-                    
                 } else if event.detail == super_t {
                     launch_terminal();
+                } else if event.detail == super_d {
+                    launch_menu();
+                } else if event.detail == super_space {
+                    toggle_float(
+                        &conn,
+                        &mut windows,
+                        &window_order,
+                        focused_index,
+                        screen_width,
+                        screen_height,
+                    )?;
+                } else if event.detail == super_c {
+                    println!("core_WM: exiting");
+                    break 'event_loop;
                 } else {
-                    // SUPER+J cycles forward, SUPER+K cycles backward.
+                    // ALT+J cycles forward, ALT+K cycles backward.
                     let delta = if event.detail == super_j {
                         1i32
                     } else if event.detail == super_k {
@@ -463,18 +776,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         focus_window(&conn, window_id)?;
                     }
                 }
-
-                if event.detail == super_c {
-                    Command::new("pkill")
-                        .arg("core_wm")
-                        .status()
-                        .expect("failed to ratio the app");
-
-                }
-
-                if event.detail == super_d {
-                    Command::new("dmenu_run");
-                }
             }
 
             _ => {}
@@ -483,4 +784,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Apparently, this sends queued requests to the X server.
         conn.flush()?;
     }
+
+    Ok(())
 }
