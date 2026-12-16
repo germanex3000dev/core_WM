@@ -6,6 +6,13 @@ four variables you're allowed to touch. Or read it for fun, I guess, if you don'
 like me. Literally. Why am I even building this? I got that asked many times, but I don't 
 know myself.
 
+> **Branch note (`usability`).** This document was written against the 0.1.5 base and its
+> line references in `src/main.rs` no longer match after the usability pass. The code now
+> also implements floating windows (`ALT+SPACE`), mouse move/resize (`ALT+LEFT` /
+> `ALT+RIGHT`), click-to-focus, the `ALT+D` app launcher and a clean `ALT+C` quit. The
+> README is the up-to-date reference for behaviour and keybindings; the explanations below
+> of X11 mechanics still hold.
+
 This documents core_WM at **version 0.1.5**, which lives entirely in `src/main.rs`
 (~437 lines). Everything below is implemented code, not wishful thinking — where
 something is planned but missing, it gets called out as missing.
